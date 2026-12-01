@@ -6,7 +6,19 @@ import numpy as np
 from sklearn.metrics import mean_squared_error, mean_absolute_error
 import math
 from models import LSTMModel, RNNModel, GRUModel, SimpleTransformerModel
+from preprocessing import (
+    DATA_DIR,
+    INPUT_STEPS,
+    OUTPUT_STEPS,
+    TARGET,
+    TEST_START,
+    build_windows,
+    create_and_save_seq2seq_dataset,
+    dataset_name,
+    load_traffic_series,
+)
 import pandas as pd
+import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 
 
@@ -38,9 +50,8 @@ def train_model(model, train_inputs, train_labels, learning_rate, epochs, batch_
 def evaluate_model(model, test_inputs, test_labels, means, stds):
     model.eval()
     with torch.no_grad():
-        predictions = model(test_inputs)
-        predictions = predictions.squeeze().detach().numpy()
-        test_labels = test_labels.squeeze().detach().numpy()
+        predictions = model(test_inputs).flatten(start_dim=1).cpu().numpy()
+        test_labels = test_labels.flatten(start_dim=1).detach().cpu().numpy()
 
         predictions = predictions * stds.reshape(-1) + means.reshape(-1)
         # Initialize lists to store evaluation metrics
@@ -82,48 +93,51 @@ def evaluate_model(model, test_inputs, test_labels, means, stds):
         return metrics_df
 
 
-def plot_predictions(model, inputs, labels, means, stds, vis_len, vis_step):
+def plot_predictions(model, inputs, labels, means, stds, timestamps, vis_len, vis_step):
     model.eval()
     with torch.no_grad():
         # Obtain the predictions
-        predictions = model(inputs[:vis_len]).squeeze().detach().numpy()
+        predictions = model(inputs[:vis_len]).flatten(start_dim=1).cpu().numpy()
         # Denormalize the predictions and actual values
         predictions = predictions * stds.reshape(-1) + means.reshape(-1)
         predictions = predictions[:, vis_step - 1]
-        actuals = labels[:vis_len, vis_step - 1].squeeze().detach().numpy()
+        actuals = labels[:vis_len].flatten(start_dim=1)[:, vis_step - 1].detach().cpu().numpy()
 
     # Plot the graph
-    plt.figure(figsize=(10, 6))
-    plt.plot(predictions, label=f'Prediction (Step {vis_step})', color='red', linewidth=2, linestyle='-')
-    plt.plot(actuals, label='Actual', color='black', linewidth=2, linestyle='--')
-    plt.title('Predictions vs Actual')
-    plt.xlabel('Time')
-    plt.ylabel('Number of vehicles')
-    plt.legend()
-    plt.savefig('visualisation/predictions_vs_actual.png', dpi=300)
+    dates = timestamps[:vis_len, vis_step - 1]
+    fig, ax = plt.subplots(figsize=(10, 6), layout='constrained')
+    ax.plot(dates, predictions, label=f'Prediction (Step {vis_step})', color='red', linewidth=2)
+    ax.plot(dates, actuals, label='Actual', color='black', linewidth=2, linestyle='--')
+    ax.set_title('Predictions vs Actual')
+    ax.set_xlabel('Date and time')
+    ax.set_ylabel('Number of vehicles')
+    ax.xaxis.set_major_locator(mdates.HourLocator(byhour=[0, 6, 12, 18]))
+    ax.xaxis.set_major_formatter(mdates.DateFormatter('%d %b\n%H:%M'))
+    ax.legend()
+    plot_dir = DATA_DIR.parent / 'visualisation'
+    plot_dir.mkdir(exist_ok=True)
+    fig.savefig(plot_dir / 'predictions_vs_actual.png', dpi=300)
+    plt.show()
 
 
 if __name__ == "__main__":
     # a. Load data
-    file_path = 'data/'
-    month = 1
-    target = "Observations"
-    input_seq_len = 12
-    output_seq_len = 6
-    file_name = f'traffic_data_M{month}_{target}_IN{input_seq_len}_OUT{output_seq_len}.npz'
-    data = np.load(file_path + file_name)
-    train_inputs = torch.Tensor(data['train_inputs'])
-    train_labels = torch.Tensor(data['train_labels'])
-    test_inputs = torch.Tensor(data['test_inputs'])
-    test_labels = torch.Tensor(data['test_labels'])
-    means = data['means']
-    stds = data['stds']
+    dataset_path = DATA_DIR / dataset_name(TARGET, INPUT_STEPS, OUTPUT_STEPS)
+    if not dataset_path.exists():
+        create_and_save_seq2seq_dataset(DATA_DIR, "raw_data.csv", TARGET, INPUT_STEPS, OUTPUT_STEPS)
+
+    with np.load(dataset_path) as data:
+        train_inputs = torch.Tensor(data['train_inputs'])
+        train_labels = torch.Tensor(data['train_labels'])
+        test_inputs = torch.Tensor(data['test_inputs'])
+        test_labels = torch.Tensor(data['test_labels'])
+        means = data['means']
+        stds = data['stds']
 
     # b. Construct model
     input_dim = 1  # Default number of features is 1
     hidden_dim = 32  # hidden layer dimension
-    output_seq_len = 6  # Output dimension
-    model = LSTMModel(input_dim, hidden_dim, output_seq_len)
+    model = LSTMModel(input_dim, hidden_dim, OUTPUT_STEPS)
 
     # c. Train the model
     learning_rate = 0.005
@@ -134,6 +148,9 @@ if __name__ == "__main__":
     evaluate_model(model, test_inputs, test_labels, means, stds)
 
     # e. Plot model prediction results
-    vis_len = 500 # Length of time for visualization
-    vis_step = 1 # Prediction step number for visualization
-    plot_predictions(model, test_inputs, test_labels, means, stds, vis_len, vis_step)
+    traffic = load_traffic_series(DATA_DIR / "raw_data.csv", TARGET)
+    test_dates = traffic.loc[traffic.index >= TEST_START].index.to_series()
+    _, target_dates = build_windows(test_dates, INPUT_STEPS, OUTPUT_STEPS)
+    if target_dates.shape[0] != len(test_labels):
+        raise ValueError("Test timestamps do not match the saved dataset. Run preprocessing.py again.")
+    plot_predictions(model, test_inputs, test_labels, means, stds, target_dates, vis_len=275, vis_step=1)

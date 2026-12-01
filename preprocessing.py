@@ -1,81 +1,77 @@
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
 
 
-def create_and_save_seq2seq_dataset(file_path, file_name, month, target, input_seq_len, output_seq_len):
-    """
-    Create and save a seq2seq dataset for traffic time series prediction.
+DATA_DIR = Path(__file__).resolve().parent / "data"
+TRAIN_START = "2011-01-01"
+TEST_START = "2011-03-01"
+TEST_END = "2011-04-01"
+INTERVAL = pd.Timedelta(seconds=300)
+TARGET = "Observations"
+INPUT_STEPS = 12
+OUTPUT_STEPS = 5
 
-    Parameters:
-    - file_path: Path to the CSV file containing the traffic data.
-    - month: The month (1-6) for which to filter the data.
-    - target: The target variable for prediction ('Duration' or 'Observations').
-    - input_seq_len: The length of the input sequences.
-    - output_seq_len: The length of the output sequences (labels).
 
-    The function reads the specified CSV file, filters data for the given month, constructs
-    input and output sequences using sliding window method, splits the data into training
-    and testing sets, and saves these datasets into a single .npz file with a name that
-    reflects the function parameters.
-    """
+def dataset_name(target, input_seq_len, output_seq_len):
+    return f"traffic_data_2011_M1-M2_train_M3_test_{target}_IN{input_seq_len}_OUT{output_seq_len}.npz"
 
-    # Read the CSV file
-    df = pd.read_csv(file_path + file_name)
 
-    # Convert CaptureDate to datetime format and filter data for the specified month
-    df['CaptureDate'] = pd.to_datetime(df['CaptureDate'])
-    df = df[df['CaptureDate'].dt.month == month]
+def build_windows(series, input_seq_len, output_seq_len):
+    window_len = input_seq_len + output_seq_len
+    # A gap starts a new segment so every forecast keeps its five-minute spacing.
+    segments = series.index.to_series().diff().ne(INTERVAL).cumsum()
+    windows = [
+        np.lib.stride_tricks.sliding_window_view(segment.to_numpy(), window_len)
+        for _, segment in series.groupby(segments)
+        if len(segment) >= window_len
+    ]
+    if not windows:
+        raise ValueError(f"No continuous segment contains {window_len} readings")
+    windows = np.concatenate(windows)
+    return windows[:, :input_seq_len], windows[:, input_seq_len:]
 
-    # Select the target column based on the prediction target
-    target_column = df[target].values
 
-    # Initialize lists to hold input and output sequences
-    input_sequences = []
-    output_sequences = []
+def load_traffic_series(csv_path, target):
+    df = pd.read_csv(csv_path)
+    df["timestamp"] = pd.to_datetime(df["CaptureDate"]) + pd.to_timedelta(df["CaptureTime"], unit="s")
+    df = df.loc[df["timestamp"].ge(TRAIN_START) & df["timestamp"].lt(TEST_END)]
+    series = df.set_index("timestamp")[target].dropna().sort_index()
+    if series.index.has_duplicates:
+        raise ValueError("Source data contains duplicate timestamps")
+    return series
 
-    # Build input and output sequences using sliding window technique
-    total_len = input_seq_len + output_seq_len
-    for i in range(len(target_column) - total_len + 1):
-        input_seq = target_column[i:i + input_seq_len]
-        output_seq = target_column[i + input_seq_len:i + total_len]
-        input_sequences.append(input_seq)
-        output_sequences.append(output_seq)
 
-    # Convert lists to numpy arrays and reshape for seq2seq modeling
-    input_sequences = np.array(input_sequences).reshape(-1, input_seq_len, 1)
-    output_sequences = np.array(output_sequences).reshape(-1, output_seq_len, 1)
+def create_and_save_seq2seq_dataset(file_path, file_name, target, input_seq_len, output_seq_len):
+    data_dir = Path(file_path)
+    series = load_traffic_series(data_dir / file_name, target)
+    train = series.loc[series.index < TEST_START]
+    test = series.loc[series.index >= TEST_START]
+    train_inputs, train_labels = build_windows(train, input_seq_len, output_seq_len)
+    test_inputs, test_labels = build_windows(test, input_seq_len, output_seq_len)
 
-    # Split the dataset into training and testing sets
-    test_size = int(len(input_sequences) * 0.2)
-    train_inputs = input_sequences[:-test_size]
-    test_inputs = input_sequences[-test_size:]
-    train_labels = output_sequences[:-test_size]
-    test_labels = output_sequences[-test_size:]
-
-    # Standardize the datasets
     scaler_inputs = StandardScaler()
     scaler_labels = StandardScaler()
+    train_inputs = scaler_inputs.fit_transform(train_inputs)[..., np.newaxis]
+    test_inputs = scaler_inputs.transform(test_inputs)[..., np.newaxis]
+    train_labels = scaler_labels.fit_transform(train_labels)
 
-    # Fit and transform the training data
-    train_inputs = scaler_inputs.fit_transform(train_inputs.reshape(-1, input_seq_len)).reshape(-1, input_seq_len, 1)
-    train_labels = scaler_labels.fit_transform(train_labels.reshape(-1, output_seq_len))
-    # Transform the testing inputs
-    test_inputs = scaler_inputs.transform(test_inputs.reshape(-1, input_seq_len)).reshape(-1, input_seq_len, 1)
+    output_path = data_dir / dataset_name(target, input_seq_len, output_seq_len)
+    np.savez(
+        output_path,
+        train_inputs=train_inputs,
+        train_labels=train_labels,
+        test_inputs=test_inputs,
+        test_labels=test_labels[..., np.newaxis],
+        means=scaler_labels.mean_,
+        stds=scaler_labels.scale_,
+    )
+    print(f"Data saved as {output_path.name}")
+    print(f"Training: {len(train)} readings, {len(train_inputs)} windows")
+    print(f"Testing: {len(test)} readings, {len(test_inputs)} windows")
 
-    means = test_labels.mean(axis=0)
-    stds = test_labels.std(axis=0)
-    # Generate a file name based on function parameters
 
-    output_name = f'traffic_data_M{month}_{target}_IN{input_seq_len}_OUT{output_seq_len}.npz'
-    # Save the datasets into a single .npz file
-    np.savez(file_path + output_name, train_inputs=train_inputs, test_inputs=test_inputs,
-             train_labels=train_labels, test_labels=test_labels, means=means, stds=stds)
-    return print(f"Data saved as {output_name}")
-
-month = 1
-target = 'Observations'
-input_seq_len = 12
-output_seq_len = 6
-# Example usage of the function
-create_and_save_seq2seq_dataset("data/", "raw_data.csv", month, target, input_seq_len, output_seq_len)
+if __name__ == "__main__":
+    create_and_save_seq2seq_dataset(DATA_DIR, "raw_data.csv", TARGET, INPUT_STEPS, OUTPUT_STEPS)
